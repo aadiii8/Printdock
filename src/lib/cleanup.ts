@@ -2,7 +2,7 @@ import cron from 'node-cron';
 import fs from 'node:fs';
 import path from 'node:path';
 import { prisma } from './db';
-import { FILES_DIR, RETENTION_MS, TUS_DIR } from './constants';
+import { FILES_DIR, RETENTION_MS, THUMBS_DIR, TUS_DIR } from './constants';
 import { safeDeleteFile } from './file-processor';
 import { purgeExpiredTracking, upsertTrackingStatus } from './tracking-db';
 import { recordOrderStatusChangeInSummary } from './daily-summary';
@@ -10,9 +10,13 @@ import { getIstDateString } from './time';
 
 const globalForCron = globalThis as unknown as {
   cleanupStarted?: boolean;
+  cleanupRunning?: boolean;
+  lastOrphanSweepAt?: number;
 };
 
 export async function runCleanupCycle() {
+  if (globalForCron.cleanupRunning) return;
+  globalForCron.cleanupRunning = true;
   const now = new Date();
 
   try {
@@ -27,10 +31,14 @@ export async function runCleanupCycle() {
     });
 
     for (const order of ordersToStripFiles) {
+      const isIdCard = order.orderType === 'id_card';
       for (const f of order.files) {
         safeDeleteFile(FILES_DIR, f.storedName);
         if (f.printableName && f.printableName !== f.storedName) {
           safeDeleteFile(FILES_DIR, f.printableName);
+        }
+        if (isIdCard) {
+          safeDeleteFile(THUMBS_DIR, f.thumbnailName);
         }
       }
       safeDeleteFile(FILES_DIR, order.idCardMergedPdf);
@@ -38,7 +46,7 @@ export async function runCleanupCycle() {
       await prisma.$transaction([
         prisma.orderFile.updateMany({
           where: { orderId: order.id },
-          data: { isDeleted: true },
+          data: { isDeleted: true, ...(isIdCard ? { thumbnailName: null } : {}) },
         }),
         prisma.printOrder.update({
           where: { id: order.id },
@@ -106,13 +114,14 @@ export async function runCleanupCycle() {
         if (f.printableName && f.printableName !== f.storedName) {
           safeDeleteFile(FILES_DIR, f.printableName);
         }
+        safeDeleteFile(THUMBS_DIR, f.thumbnailName);
       }
       safeDeleteFile(FILES_DIR, order.idCardMergedPdf);
 
       await prisma.$transaction([
         prisma.orderFile.updateMany({
           where: { orderId: order.id },
-          data: { isDeleted: true },
+          data: { isDeleted: true, thumbnailName: null },
         }),
         prisma.printOrder.update({
           where: { id: order.id },
@@ -152,8 +161,78 @@ export async function runCleanupCycle() {
 
     // 5. Purge separate fast tracking DB every 4 hours
     purgeExpiredTracking(false);
+
+    // 6. Purge thumbnails for completed/deleted orders older than 24 hours so thumbnails never accumulate forever
+    const thumbCutoff = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const oldThumbFiles = await prisma.orderFile.findMany({
+      where: {
+        isDeleted: true,
+        thumbnailName: { not: null },
+        createdAt: { lte: thumbCutoff },
+      },
+      take: 100,
+    });
+    if (oldThumbFiles.length > 0) {
+      for (const tf of oldThumbFiles) {
+        safeDeleteFile(THUMBS_DIR, tf.thumbnailName);
+      }
+      await prisma.orderFile.updateMany({
+        where: { id: { in: oldThumbFiles.map((x) => x.id) } },
+        data: { thumbnailName: null },
+      });
+    }
+
+    // 7. Periodically sweep unreferenced orphaned files in FILES_DIR / THUMBS_DIR older than 24h
+    const lastSweep = globalForCron.lastOrphanSweepAt ?? 0;
+    if (now.getTime() - lastSweep >= 15 * 60 * 1000) {
+      globalForCron.lastOrphanSweepAt = now.getTime();
+      const orphanCutoffMs = now.getTime() - 24 * 60 * 60 * 1000;
+
+      const [referencedFiles, referencedOrders] = await Promise.all([
+        prisma.orderFile.findMany({
+          where: { OR: [{ isDeleted: false }, { thumbnailName: { not: null } }] },
+          select: { storedName: true, printableName: true, thumbnailName: true },
+        }),
+        prisma.printOrder.findMany({
+          where: { filesDeleted: false, idCardMergedPdf: { not: null } },
+          select: { idCardMergedPdf: true },
+        }),
+      ]);
+
+      const keepFiles = new Set<string>();
+      const keepThumbs = new Set<string>();
+      for (const rf of referencedFiles) {
+        keepFiles.add(path.basename(rf.storedName));
+        if (rf.printableName) keepFiles.add(path.basename(rf.printableName));
+        if (rf.thumbnailName) keepThumbs.add(path.basename(rf.thumbnailName));
+      }
+      for (const ro of referencedOrders) {
+        if (ro.idCardMergedPdf) keepFiles.add(path.basename(ro.idCardMergedPdf));
+      }
+
+      for (const [dir, keepSet] of [
+        [FILES_DIR, keepFiles],
+        [THUMBS_DIR, keepThumbs],
+      ] as const) {
+        if (!fs.existsSync(dir)) continue;
+        for (const entry of fs.readdirSync(dir)) {
+          if (keepSet.has(entry)) continue;
+          const full = path.join(dir, entry);
+          try {
+            const stat = fs.statSync(full);
+            if (stat.isFile() && stat.mtimeMs < orphanCutoffMs) {
+              fs.unlinkSync(full);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
   } catch (err) {
     console.error('[Printdock Cleanup Error]', err);
+  } finally {
+    globalForCron.cleanupRunning = false;
   }
 }
 

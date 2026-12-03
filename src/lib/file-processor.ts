@@ -1,5 +1,7 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileTypeFromBuffer } from 'file-type';
@@ -15,6 +17,7 @@ import {
   THUMBS_DIR,
   TUS_DIR,
 } from './constants';
+import { escapeHtml } from './shared-constants';
 
 const execFileAsync = promisify(execFile);
 
@@ -26,14 +29,20 @@ export function ensureStorageDirs() {
   }
 }
 
+export function extractFileExtension(filename: string): string {
+  const clean = (filename || '').trim();
+  const lastDot = clean.lastIndexOf('.');
+  if (lastDot !== -1 && lastDot < clean.length - 1) {
+    return clean.slice(lastDot + 1).toLowerCase();
+  }
+  return '';
+}
+
 export async function verifyMagicBytes(
   filePath: string,
   originalName: string
 ): Promise<{ valid: boolean; ext: string; mime: string; error?: string }> {
-  const ext = path.extname(originalName).replace('.', '').toLowerCase();
-  if (!ext || !ALLOWED_EXTENSIONS.has(ext)) {
-    return { valid: false, ext, mime: '', error: `File extension .${ext || '?'} is not allowed` };
-  }
+  let ext = extractFileExtension(originalName);
 
   const fdHead = fs.openSync(filePath, 'r');
   let detected: Awaited<ReturnType<typeof fileTypeFromBuffer>>;
@@ -45,6 +54,20 @@ export async function verifyMagicBytes(
   } finally {
     fs.closeSync(fdHead);
   }
+
+  // Fallback for files without extension or dotfiles (.jpeg, .png, etc.) based on magic bytes
+  if ((!ext || !ALLOWED_EXTENSIONS.has(ext)) && detected) {
+    if (detected.mime === 'image/jpeg') ext = 'jpeg';
+    else if (detected.mime === 'image/png') ext = 'png';
+    else if (detected.mime === 'image/webp') ext = 'webp';
+    else if (detected.mime === 'application/pdf') ext = 'pdf';
+    else if (detected.mime === 'image/tiff') ext = 'tiff';
+  }
+
+  if (!ext || !ALLOWED_EXTENSIONS.has(ext)) {
+    return { valid: false, ext, mime: '', error: `File extension .${ext || '?'} is not allowed` };
+  }
+
   if (!detected) {
     return { valid: false, ext, mime: '', error: 'Could not verify file signature' };
   }
@@ -52,14 +75,13 @@ export async function verifyMagicBytes(
   if (ext === 'pdf' && detected.mime === 'application/pdf') {
     return { valid: true, ext: 'pdf', mime: 'application/pdf' };
   }
-  if ((ext === 'jpg' || ext === 'jpeg') && detected.mime === 'image/jpeg') {
-    return { valid: true, ext: 'jpg', mime: 'image/jpeg' };
-  }
-  if (ext === 'png' && detected.mime === 'image/png') {
-    return { valid: true, ext: 'png', mime: 'image/png' };
-  }
-  if ((ext === 'tif' || ext === 'tiff') && detected.mime === 'image/tiff') {
-    return { valid: true, ext: 'tiff', mime: 'image/tiff' };
+
+  // Allow valid image signatures cleanly across image extensions (handles phone-renamed .jpeg/.webp/.png)
+  if (IMAGE_EXTENSIONS.has(ext)) {
+    if (detected.mime === 'image/jpeg') return { valid: true, ext: 'jpg', mime: 'image/jpeg' };
+    if (detected.mime === 'image/png') return { valid: true, ext: 'png', mime: 'image/png' };
+    if (detected.mime === 'image/webp') return { valid: true, ext: 'webp', mime: 'image/webp' };
+    if (detected.mime === 'image/tiff') return { valid: true, ext: 'tiff', mime: 'image/tiff' };
   }
 
   if (OFFICE_EXTENSIONS.has(ext)) {
@@ -102,6 +124,19 @@ export async function verifyMagicBytes(
 }
 
 let cachedSofficePath: string | null | undefined;
+const globalForSoffice = globalThis as unknown as {
+  sofficeQueue?: Promise<void>;
+  pendingConversions?: Map<string, Promise<string | null>>;
+};
+
+function runWithSofficeQueue<T>(task: () => Promise<T>): Promise<T> {
+  const prev = globalForSoffice.sofficeQueue ?? Promise.resolve();
+  let release!: () => void;
+  globalForSoffice.sofficeQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return prev.then(task).finally(() => release());
+}
 
 async function findSoffice(): Promise<string | null> {
   if (cachedSofficePath !== undefined) return cachedSofficePath;
@@ -122,25 +157,96 @@ export async function convertOfficeToPdf(inputPath: string): Promise<string | nu
   const soffice = await findSoffice();
   if (!soffice) return null;
 
-  try {
-    await execFileAsync(
-      soffice,
-      ['--headless', '--norestore', '--nolockcheck', '--convert-to', 'pdf', '--outdir', FILES_DIR, inputPath],
-      { timeout: 45000 }
-    );
-    const baseName = path.basename(inputPath, path.extname(inputPath));
-    const expectedPdf = `${baseName}.pdf`;
-    if (fs.existsSync(path.join(FILES_DIR, expectedPdf))) {
+  const baseName = path.basename(inputPath, path.extname(inputPath));
+  const expectedPdf = `${baseName}.pdf`;
+  const outPdfPath = path.join(FILES_DIR, expectedPdf);
+  if (fs.existsSync(outPdfPath)) {
+    return expectedPdf;
+  }
+
+  const pendingMap =
+    globalForSoffice.pendingConversions ?? (globalForSoffice.pendingConversions = new Map());
+  const existing = pendingMap.get(inputPath);
+  if (existing) return existing;
+
+  const jobPromise = runWithSofficeQueue(async () => {
+    if (fs.existsSync(outPdfPath)) {
       return expectedPdf;
     }
-  } catch (err) {
-    console.error('LibreOffice conversion failed:', err);
+    const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'printdock-lo-'));
+    try {
+      const userInstallationArg = `-env:UserInstallation=${pathToFileURL(profileDir).href}`;
+      await execFileAsync(
+        soffice,
+        [
+          '--headless',
+          '--norestore',
+          '--nolockcheck',
+          userInstallationArg,
+          '--convert-to',
+          'pdf',
+          '--outdir',
+          FILES_DIR,
+          inputPath,
+        ],
+        { timeout: 45000 }
+      );
+      if (fs.existsSync(outPdfPath)) {
+        return expectedPdf;
+      }
+    } catch (err) {
+      console.error('LibreOffice conversion failed:', err);
+    } finally {
+      try {
+        fs.rmSync(profileDir, { recursive: true, force: true });
+      } catch {
+        // ignore temp cleanup failure
+      }
+    }
+    return null;
+  }).finally(() => {
+    pendingMap.delete(inputPath);
+  });
+
+  pendingMap.set(inputPath, jobPromise);
+  return jobPromise;
+}
+
+const LARGE_PDF_STREAM_THRESHOLD_BYTES = 25 * 1024 * 1024;
+
+async function countPdfPagesStreaming(pdfPath: string): Promise<number> {
+  const overlapLen = 32;
+  let tail = '';
+  let count = 0;
+  const regex = /\/Type\s*\/Page\b(?!s)/g;
+
+  const stream = fs.createReadStream(pdfPath, {
+    encoding: 'latin1',
+    highWaterMark: 1024 * 1024,
+  });
+
+  for await (const chunk of stream) {
+    const combined = tail + String(chunk);
+    regex.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = regex.exec(combined)) !== null) {
+      // Count markers ending inside the new chunk so boundary markers are counted once
+      if (m.index + m[0].length > tail.length) {
+        count += 1;
+      }
+    }
+    tail = combined.slice(-overlapLen);
   }
-  return null;
+
+  return Math.max(1, count);
 }
 
 export async function countPdfPages(pdfPath: string): Promise<number> {
   try {
+    const stat = fs.statSync(pdfPath);
+    if (stat.size > LARGE_PDF_STREAM_THRESHOLD_BYTES) {
+      return await countPdfPagesStreaming(pdfPath);
+    }
     const bytes = fs.readFileSync(pdfPath);
     const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
     return Math.max(1, doc.getPageCount());
@@ -160,7 +266,7 @@ export async function createThumbnail(
 
   try {
     if (IMAGE_EXTENSIONS.has(ext)) {
-      await sharp(filePath)
+      await sharp(filePath, { limitInputPixels: 40_000_000 })
         .rotate()
         .resize(320, 320, { fit: 'inside', withoutEnlargement: true })
         .jpeg({ quality: 75 })
@@ -169,9 +275,9 @@ export async function createThumbnail(
     }
 
     // Generate clean badge thumbnail for PDF & Office documents
-    const label = ext.toUpperCase();
+    const label = escapeHtml(ext.toUpperCase());
     const bgColor = ext === 'pdf' ? '#DC2626' : ext === 'xlsx' ? '#16A34A' : ext === 'pptx' ? '#EA580C' : '#2563EB';
-    const shortName = originalName.slice(0, 18).replace(/[<>&'"]/g, '');
+    const shortName = escapeHtml(originalName.slice(0, 18));
     const svg = `
       <svg width="240" height="180" xmlns="http://www.w3.org/2000/svg">
         <rect width="240" height="180" rx="16" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
@@ -202,7 +308,9 @@ export async function generateIdCardA4Pdf(params: {
   const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
 
   const processSide = async (imgPath: string) => {
-    let pipeline = sharp(imgPath).rotate().resize(1000, 650, { fit: 'inside', withoutEnlargement: true });
+    let pipeline = sharp(imgPath, { limitInputPixels: 40_000_000 })
+      .rotate()
+      .resize(1000, 650, { fit: 'inside', withoutEnlargement: true });
     if (params.printMode === 'bw') {
       pipeline = pipeline.grayscale();
     }

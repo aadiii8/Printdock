@@ -8,8 +8,26 @@ export async function GET(req: Request) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const origin = process.env.NEXT_PUBLIC_APP_URL || new URL(req.url).origin;
-  const shopUrl = `${origin}/shop/${shop.slug}`;
+  const reqUrl = new URL(req.url);
+  const hasProxyHost = Boolean(req.headers.get('x-forwarded-host') || req.headers.get('cf-visitor'));
+  const forwardedHost =
+    req.headers.get('x-forwarded-host')?.split(',')[0].trim() || req.headers.get('host');
+  let proto = req.headers.get('x-forwarded-proto')?.split(',')[0].trim();
+  if (!proto) {
+    const cfVisitor = req.headers.get('cf-visitor');
+    if (cfVisitor?.includes('"https"')) proto = 'https';
+  }
+  const detectedOrigin = forwardedHost
+    ? `${proto || reqUrl.protocol.replace(':', '')}://${forwardedHost}`
+    : reqUrl.origin;
+  const configuredAppUrl = process.env.NEXT_PUBLIC_APP_URL?.trim();
+  const isInternalHost =
+    !forwardedHost || /^(0\.0\.0\.0|127\.0\.0\.1|localhost)(:3000)?$/i.test(forwardedHost);
+  const origin =
+    !hasProxyHost && isInternalHost && configuredAppUrl && configuredAppUrl !== 'http://localhost:3000'
+      ? configuredAppUrl
+      : detectedOrigin;
+  const shopUrl = `${origin.replace(/\/$/, '')}/shop/${shop.slug}`;
 
   // Plain black & white QR for maximum scanning reliability
   const qrDataUrl = await QRCode.toDataURL(shopUrl, {

@@ -7,7 +7,11 @@ import { PrintdockLogo } from '@/components/PrintdockLogo';
 export default function ForgotPasswordPage() {
   const [identifier, setIdentifier] = useState('');
   const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<{ message: string; resetUrl?: string } | null>(null);
+  const [result, setResult] = useState<{
+    message: string;
+    adminPhone?: string;
+    adminEmail?: string;
+  } | null>(null);
   const [error, setError] = useState('');
 
   async function handleSubmit(e: React.FormEvent) {
@@ -35,7 +39,7 @@ export default function ForgotPasswordPage() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col justify-center px-4 py-10">
+    <div className="min-h-screen surface-light bg-slate-50 flex flex-col justify-center px-4 py-10">
       <div className="mx-auto w-full max-w-md">
         <div className="mb-6 text-center">
           <Link href="/" className="inline-block">
@@ -50,15 +54,13 @@ export default function ForgotPasswordPage() {
         <div className="rounded-2xl bg-white p-6 shadow-md ring-1 ring-slate-200 sm:p-8">
           {result ? (
             <div className="space-y-4 text-sm">
-              <div className="rounded-xl bg-emerald-50 p-4 text-emerald-800 ring-1 ring-emerald-200">
+              <div className="rounded-xl bg-emerald-50 p-4 text-emerald-800 ring-1 ring-emerald-200 space-y-2">
                 <p className="font-semibold">{result.message}</p>
-                {result.resetUrl && (
-                  <Link
-                    href={result.resetUrl}
-                    className="mt-3 inline-block rounded-lg bg-blue-600 px-4 py-2 font-semibold text-white hover:bg-blue-700"
-                  >
-                    Open Password Reset Link →
-                  </Link>
+                {(result.adminPhone || result.adminEmail) && (
+                  <div className="border-t border-emerald-200 pt-2 text-xs text-emerald-900 space-y-1">
+                    {result.adminPhone && <p>Admin Phone: {result.adminPhone}</p>}
+                    {result.adminEmail && <p>Admin Email: {result.adminEmail}</p>}
+                  </div>
                 )}
               </div>
               <Link href="/login" className="block text-center text-blue-600 font-semibold">
@@ -78,7 +80,7 @@ export default function ForgotPasswordPage() {
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
                   placeholder="shop@example.com or +91 98..."
-                  className="w-full min-h-[48px] rounded-xl border border-slate-300 px-3.5 text-base text-slate-900 focus:border-blue-600 focus:outline-none"
+                  className="w-full min-h-[48px] rounded-xl border border-slate-300 bg-white px-3.5 text-base text-slate-900 focus:border-blue-600 focus:outline-none"
                 />
               </div>
               <button

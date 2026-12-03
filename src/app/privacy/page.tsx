@@ -3,7 +3,7 @@ import { PrintdockLogo } from '@/components/PrintdockLogo';
 
 export default function PrivacyPage() {
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-800">
+    <div className="min-h-screen surface-light bg-slate-50 text-slate-800">
       <header className="border-b border-slate-200 bg-white">
         <div className="mx-auto flex max-w-4xl items-center justify-between px-4 py-4">
           <Link href="/">
@@ -24,12 +24,13 @@ export default function PrivacyPage() {
               Customers do not create accounts, and phone numbers or emails are never required to
               submit a print order. Your name field is completely optional.
             </p>
-            <h2 className="text-base font-semibold text-slate-900 pt-2">2. Strict 30-Minute File Wipe</h2>
+            <h2 className="text-base font-semibold text-slate-900 pt-2">2. Instant Deletion &amp; Privacy-First Retention</h2>
             <p>
-              Full-resolution PDFs, Word/Excel/PPT files, and ID card photos are permanently erased
-              from storage exactly 30 minutes after the shopkeeper finishes printing or rejects the
-              order. Unopened orders are auto-rejected after 2 hours, and abandoned files are deleted
-              within 12 hours.
+              Full-resolution PDFs, Word/Excel/PPT files, and ID card photos (plus 2-in-1 ID card
+              thumbnails) are permanently erased from server storage the moment you cancel or the
+              shopkeeper marks a file printed or completed. Rejected orders are automatically purged
+              within 30 minutes (giving you time to check at the counter), abandoned unprinted orders
+              within 12 hours, and any remaining non-ID reference thumbnails within 24 hours.
             </p>
             <h2 className="text-base font-semibold text-slate-900 pt-2">3. Ephemeral Status Tracking</h2>
             <p>
